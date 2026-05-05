@@ -238,6 +238,11 @@ ExecHashJoinImpl(PlanState *pstate, bool parallel)
 				 * from the outer plan node.  If we succeed, we have to stash
 				 * it away for later consumption by ExecHashJoinOuterGetTuple.
 				 */
+				
+				// 使得 HJ_FILL_OUTER_TUPLE 可以执行	
+				node->hj_NullInnerTupleSlot = ExecInitNullTupleSlot(node->js.ps.state, ExecGetResultType(outerPlanState(node)), &TTSOpsVirtual);
+				// 接下来正常执行 HJ_BUILD_HASHTABLE 以免遗漏必要的初始化
+
 				if (HJ_FILL_INNER(node))
 				{
 					/* no chance to not build the hash table */
@@ -372,132 +377,136 @@ ExecHashJoinImpl(PlanState *pstate, bool parallel)
 				econtext->ecxt_outertuple = outerTupleSlot;
 				node->hj_MatchedOuter = false;
 
-				/*
-				 * Find the corresponding bucket for this tuple in the main
-				 * hash table or skew hash table.
-				 */
-				node->hj_CurHashValue = hashvalue;
-				ExecHashGetBucketAndBatch(hashtable, hashvalue,
-										  &node->hj_CurBucketNo, &batchno);
-				node->hj_CurSkewBucketNo = ExecHashGetSkewBucket(hashtable,
-																 hashvalue);
-				node->hj_CurTuple = NULL;
+				// 获取完 outer tuple 之后，直接跳转到 HJ_FILL_OUTER_TUPLE 以输出空白的目标结果
+				node->hj_JoinState = HJ_FILL_OUTER_TUPLE;
+				continue;
 
-				/*
-				 * The tuple might not belong to the current batch (where
-				 * "current batch" includes the skew buckets if any).
-				 */
-				if (batchno != hashtable->curbatch &&
-					node->hj_CurSkewBucketNo == INVALID_SKEW_BUCKET_NO)
-				{
-					bool		shouldFree;
-					MinimalTuple mintuple = ExecFetchSlotMinimalTuple(outerTupleSlot,
-																	  &shouldFree);
+			// 	/*
+			// 	 * Find the corresponding bucket for this tuple in the main
+			// 	 * hash table or skew hash table.
+			// 	 */
+			// 	node->hj_CurHashValue = hashvalue;
+			// 	ExecHashGetBucketAndBatch(hashtable, hashvalue,
+			// 							  &node->hj_CurBucketNo, &batchno);
+			// 	node->hj_CurSkewBucketNo = ExecHashGetSkewBucket(hashtable,
+			// 													 hashvalue);
+			// 	node->hj_CurTuple = NULL;
 
-					/*
-					 * Need to postpone this outer tuple to a later batch.
-					 * Save it in the corresponding outer-batch file.
-					 */
-					Assert(parallel_state == NULL);
-					Assert(batchno > hashtable->curbatch);
-					ExecHashJoinSaveTuple(mintuple, hashvalue,
-										  &hashtable->outerBatchFile[batchno]);
+			// 	/*
+			// 	 * The tuple might not belong to the current batch (where
+			// 	 * "current batch" includes the skew buckets if any).
+			// 	 */
+			// 	if (batchno != hashtable->curbatch &&
+			// 		node->hj_CurSkewBucketNo == INVALID_SKEW_BUCKET_NO)
+			// 	{
+			// 		bool		shouldFree;
+			// 		MinimalTuple mintuple = ExecFetchSlotMinimalTuple(outerTupleSlot,
+			// 														  &shouldFree);
 
-					if (shouldFree)
-						heap_free_minimal_tuple(mintuple);
+			// 		/*
+			// 		 * Need to postpone this outer tuple to a later batch.
+			// 		 * Save it in the corresponding outer-batch file.
+			// 		 */
+			// 		Assert(parallel_state == NULL);
+			// 		Assert(batchno > hashtable->curbatch);
+			// 		ExecHashJoinSaveTuple(mintuple, hashvalue,
+			// 							  &hashtable->outerBatchFile[batchno]);
 
-					/* Loop around, staying in HJ_NEED_NEW_OUTER state */
-					continue;
-				}
+			// 		if (shouldFree)
+			// 			heap_free_minimal_tuple(mintuple);
 
-				/* OK, let's scan the bucket for matches */
-				node->hj_JoinState = HJ_SCAN_BUCKET;
+			// 		/* Loop around, staying in HJ_NEED_NEW_OUTER state */
+			// 		continue;
+			// 	}
 
-				/* FALL THRU */
+			// 	/* OK, let's scan the bucket for matches */
+			// 	node->hj_JoinState = HJ_SCAN_BUCKET;
 
-			case HJ_SCAN_BUCKET:
+			// 	/* FALL THRU */
 
-				/*
-				 * Scan the selected hash bucket for matches to current outer
-				 */
-				if (parallel)
-				{
-					if (!ExecParallelScanHashBucket(node, econtext))
-					{
-						/* out of matches; check for possible outer-join fill */
-						node->hj_JoinState = HJ_FILL_OUTER_TUPLE;
-						continue;
-					}
-				}
-				else
-				{
-					if (!ExecScanHashBucket(node, econtext))
-					{
-						/* out of matches; check for possible outer-join fill */
-						node->hj_JoinState = HJ_FILL_OUTER_TUPLE;
-						continue;
-					}
-				}
+			// case HJ_SCAN_BUCKET:
 
-				/*
-				 * We've got a match, but still need to test non-hashed quals.
-				 * ExecScanHashBucket already set up all the state needed to
-				 * call ExecQual.
-				 *
-				 * If we pass the qual, then save state for next call and have
-				 * ExecProject form the projection, store it in the tuple
-				 * table, and return the slot.
-				 *
-				 * Only the joinquals determine tuple match status, but all
-				 * quals must pass to actually return the tuple.
-				 */
-				if (joinqual == NULL || ExecQual(joinqual, econtext))
-				{
-					node->hj_MatchedOuter = true;
+			// 	/*
+			// 	 * Scan the selected hash bucket for matches to current outer
+			// 	 */
+			// 	if (parallel)
+			// 	{
+			// 		if (!ExecParallelScanHashBucket(node, econtext))
+			// 		{
+			// 			/* out of matches; check for possible outer-join fill */
+			// 			node->hj_JoinState = HJ_FILL_OUTER_TUPLE;
+			// 			continue;
+			// 		}
+			// 	}
+			// 	else
+			// 	{
+			// 		if (!ExecScanHashBucket(node, econtext))
+			// 		{
+			// 			/* out of matches; check for possible outer-join fill */
+			// 			node->hj_JoinState = HJ_FILL_OUTER_TUPLE;
+			// 			continue;
+			// 		}
+			// 	}
 
-					if (parallel)
-					{
-						/*
-						 * Full/right outer joins are currently not supported
-						 * for parallel joins, so we don't need to set the
-						 * match bit.  Experiments show that it's worth
-						 * avoiding the shared memory traffic on large
-						 * systems.
-						 */
-						Assert(!HJ_FILL_INNER(node));
-					}
-					else
-					{
-						/*
-						 * This is really only needed if HJ_FILL_INNER(node),
-						 * but we'll avoid the branch and just set it always.
-						 */
-						HeapTupleHeaderSetMatch(HJTUPLE_MINTUPLE(node->hj_CurTuple));
-					}
+			// 	/*
+			// 	 * We've got a match, but still need to test non-hashed quals.
+			// 	 * ExecScanHashBucket already set up all the state needed to
+			// 	 * call ExecQual.
+			// 	 *
+			// 	 * If we pass the qual, then save state for next call and have
+			// 	 * ExecProject form the projection, store it in the tuple
+			// 	 * table, and return the slot.
+			// 	 *
+			// 	 * Only the joinquals determine tuple match status, but all
+			// 	 * quals must pass to actually return the tuple.
+			// 	 */
+			// 	if (joinqual == NULL || ExecQual(joinqual, econtext))
+			// 	{
+			// 		node->hj_MatchedOuter = true;
 
-					/* In an antijoin, we never return a matched tuple */
-					if (node->js.jointype == JOIN_ANTI)
-					{
-						node->hj_JoinState = HJ_NEED_NEW_OUTER;
-						continue;
-					}
+			// 		if (parallel)
+			// 		{
+			// 			/*
+			// 			 * Full/right outer joins are currently not supported
+			// 			 * for parallel joins, so we don't need to set the
+			// 			 * match bit.  Experiments show that it's worth
+			// 			 * avoiding the shared memory traffic on large
+			// 			 * systems.
+			// 			 */
+			// 			Assert(!HJ_FILL_INNER(node));
+			// 		}
+			// 		else
+			// 		{
+			// 			/*
+			// 			 * This is really only needed if HJ_FILL_INNER(node),
+			// 			 * but we'll avoid the branch and just set it always.
+			// 			 */
+			// 			HeapTupleHeaderSetMatch(HJTUPLE_MINTUPLE(node->hj_CurTuple));
+			// 		}
 
-					/*
-					 * If we only need to join to the first matching inner
-					 * tuple, then consider returning this one, but after that
-					 * continue with next outer tuple.
-					 */
-					if (node->js.single_match)
-						node->hj_JoinState = HJ_NEED_NEW_OUTER;
+			// 		/* In an antijoin, we never return a matched tuple */
+			// 		if (node->js.jointype == JOIN_ANTI)
+			// 		{
+			// 			node->hj_JoinState = HJ_NEED_NEW_OUTER;
+			// 			continue;
+			// 		}
 
-					if (otherqual == NULL || ExecQual(otherqual, econtext))
-						return ExecProject(node->js.ps.ps_ProjInfo);
-					else
-						InstrCountFiltered2(node, 1);
-				}
-				else
-					InstrCountFiltered1(node, 1);
-				break;
+			// 		/*
+			// 		 * If we only need to join to the first matching inner
+			// 		 * tuple, then consider returning this one, but after that
+			// 		 * continue with next outer tuple.
+			// 		 */
+			// 		if (node->js.single_match)
+			// 			node->hj_JoinState = HJ_NEED_NEW_OUTER;
+
+			// 		if (otherqual == NULL || ExecQual(otherqual, econtext))
+			// 			return ExecProject(node->js.ps.ps_ProjInfo);
+			// 		else
+			// 			InstrCountFiltered2(node, 1);
+			// 	}
+			// 	else
+			// 		InstrCountFiltered1(node, 1);
+			// 	break;
 
 			case HJ_FILL_OUTER_TUPLE:
 
@@ -524,31 +533,31 @@ ExecHashJoinImpl(PlanState *pstate, bool parallel)
 				}
 				break;
 
-			case HJ_FILL_INNER_TUPLES:
+			// case HJ_FILL_INNER_TUPLES:
 
-				/*
-				 * We have finished a batch, but we are doing right/full join,
-				 * so any unmatched inner tuples in the hashtable have to be
-				 * emitted before we continue to the next batch.
-				 */
-				if (!ExecScanHashTableForUnmatched(node, econtext))
-				{
-					/* no more unmatched tuples */
-					node->hj_JoinState = HJ_NEED_NEW_BATCH;
-					continue;
-				}
+			// 	/*
+			// 	 * We have finished a batch, but we are doing right/full join,
+			// 	 * so any unmatched inner tuples in the hashtable have to be
+			// 	 * emitted before we continue to the next batch.
+			// 	 */
+			// 	if (!ExecScanHashTableForUnmatched(node, econtext))
+			// 	{
+			// 		/* no more unmatched tuples */
+			// 		node->hj_JoinState = HJ_NEED_NEW_BATCH;
+			// 		continue;
+			// 	}
 
-				/*
-				 * Generate a fake join tuple with nulls for the outer tuple,
-				 * and return it if it passes the non-join quals.
-				 */
-				econtext->ecxt_outertuple = node->hj_NullOuterTupleSlot;
+			// 	/*
+			// 	 * Generate a fake join tuple with nulls for the outer tuple,
+			// 	 * and return it if it passes the non-join quals.
+			// 	 */
+			// 	econtext->ecxt_outertuple = node->hj_NullOuterTupleSlot;
 
-				if (otherqual == NULL || ExecQual(otherqual, econtext))
-					return ExecProject(node->js.ps.ps_ProjInfo);
-				else
-					InstrCountFiltered2(node, 1);
-				break;
+			// 	if (otherqual == NULL || ExecQual(otherqual, econtext))
+			// 		return ExecProject(node->js.ps.ps_ProjInfo);
+			// 	else
+			// 		InstrCountFiltered2(node, 1);
+			// 	break;
 
 			case HJ_NEED_NEW_BATCH:
 
