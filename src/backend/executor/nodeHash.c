@@ -91,8 +91,41 @@ static void ExecParallelHashCloseBatchAccessors(HashJoinTable hashtable);
 static TupleTableSlot *
 ExecHash(PlanState *pstate)
 {
-	elog(ERROR, "Hash node does not support ExecProcNode call convention");
-	return NULL;
+	ExprContext *econtext;
+
+	HashState *node = castNode(HashState, pstate);
+	// Postgres 通常会把 Plan 节点的第一个子节点放入 outerPlan / leftTree
+	// 而 Hash Plan 只有一个子节点，因此只在 outerPlan 中
+	PlanState *planNode = outerPlanState(node);
+    HashJoinTable hashtable = node->hashtable;
+    TupleTableSlot *slot;
+    uint32 hashvalue;
+
+	// 从 Hash 节点中取一条输入 tuple
+    slot = ExecProcNode(planNode);
+    if (TupIsNull(slot))
+        return NULL;
+
+	// 将当前要处理的 tuple 放入表达式上下文
+    econtext = node->ps.ps_ExprContext;
+    econtext->ecxt_outertuple = slot;
+
+	// 执行哈希操作
+    if (ExecHashGetHashValue(hashtable, econtext, node->hashkeys,
+                             false, hashtable->keepNulls, &hashvalue))
+    {
+		// 将新的哈希值插入该表的哈希表中
+        ExecHashTableInsert(hashtable, slot, hashvalue);
+        hashtable->totalTuples++;
+    }
+
+	/*
+	 * Very important:
+	 * Do not return the child slot directly.
+	 * Hash node advertises ps_ResultTupleSlot as TTSOpsMinimalTuple,
+	 * so return a slot matching that contract.
+	 */
+	return ExecCopySlot(node->ps.ps_ResultTupleSlot, slot);
 }
 
 /* ----------------------------------------------------------------
@@ -1934,7 +1967,7 @@ ExecScanHashBucket(HashJoinState *hjstate,
 				   ExprContext *econtext)
 {
 	ExprState  *hjclauses = hjstate->hashclauses;
-	HashJoinTable hashtable = hjstate->hj_HashTable;
+	HashJoinTable hashtable = hjstate->hj_InnerHashTable;
 	HashJoinTuple hashTuple = hjstate->hj_CurTuple;
 	uint32		hashvalue = hjstate->hj_CurHashValue;
 
@@ -1995,7 +2028,7 @@ ExecParallelScanHashBucket(HashJoinState *hjstate,
 						   ExprContext *econtext)
 {
 	ExprState  *hjclauses = hjstate->hashclauses;
-	HashJoinTable hashtable = hjstate->hj_HashTable;
+	HashJoinTable hashtable = hjstate->hj_InnerHashTable;
 	HashJoinTuple hashTuple = hjstate->hj_CurTuple;
 	uint32		hashvalue = hjstate->hj_CurHashValue;
 
@@ -2068,7 +2101,7 @@ ExecPrepHashTableForUnmatched(HashJoinState *hjstate)
 bool
 ExecScanHashTableForUnmatched(HashJoinState *hjstate, ExprContext *econtext)
 {
-	HashJoinTable hashtable = hjstate->hj_HashTable;
+	HashJoinTable hashtable = hjstate->hj_InnerHashTable;
 	HashJoinTuple hashTuple = hjstate->hj_CurTuple;
 
 	for (;;)

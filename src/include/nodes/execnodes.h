@@ -1946,11 +1946,20 @@ typedef struct HashJoinState
 	List	   *hj_OuterHashKeys;	/* list of ExprState nodes */
 	List	   *hj_HashOperators;	/* list of operator OIDs */
 	List	   *hj_Collations;
-	HashJoinTable hj_HashTable;
+	// 对于对称哈希，需要为 inner 和 outer 都维护 Hash Table
+	HashJoinTable hj_InnerHashTable;
+	HashJoinTable hj_OuterHashTable;
+	TupleTableSlot *hj_CurOuterTupleSlot;
+	TupleTableSlot *hj_CurInnerTupleSlot;
+	bool		hj_OuterDone;
+	bool		hj_InnerDone;
 	uint32		hj_CurHashValue;
 	int			hj_CurBucketNo;
 	int			hj_CurSkewBucketNo;
 	HashJoinTuple hj_CurTuple;
+	uint32		hj_CurOuterHashValue;
+	int			hj_CurOuterBucketNo;
+	HashJoinTuple hj_CurOuterTuple;
 	TupleTableSlot *hj_OuterTupleSlot;
 	TupleTableSlot *hj_HashTupleSlot;
 	TupleTableSlot *hj_NullOuterTupleSlot;
