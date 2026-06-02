@@ -1,0 +1,126 @@
+diff --git a/src/include/nodes/execnodes.h b/src/include/nodes/execnodes.h
+--- a/src/include/nodes/execnodes.h
++++ b/src/include/nodes/execnodes.h
+@@ -2290,6 +2290,7 @@ typedef struct HashState
+ 	PlanState	ps;				/* its first field is NodeTag */
+ 	HashJoinTable hashtable;	/* hash table for the hashjoin */
+ 	List	   *hashkeys;		/* list of ExprState nodes */
++	uint32		hashvalue;		/* hash value of tuple most recently returned by ExecHash */
+ 
+ 	SharedHashInfo *shared_info;	/* one entry per worker */
+ 	HashInstrumentation *hinstrument;	/* this worker's entry */
+diff --git a/src/backend/executor/nodeHash.c b/src/backend/executor/nodeHash.c
+--- a/src/backend/executor/nodeHash.c
++++ b/src/backend/executor/nodeHash.c
+@@ -99,34 +99,44 @@ ExecHash(PlanState *pstate)
+ 	PlanState *planNode = outerPlanState(node);
+     HashJoinTable hashtable = node->hashtable;
+     TupleTableSlot *slot;
+     uint32 hashvalue;
+ 
+-	// 从 Hash 节点中取一条输入 tuple
+-    slot = ExecProcNode(planNode);
+-    if (TupIsNull(slot))
+-        return NULL;
+-
+-	// 将当前要处理的 tuple 放入表达式上下文
+     econtext = node->ps.ps_ExprContext;
+-    econtext->ecxt_outertuple = slot;
+ 
+-	// 执行哈希操作
+-    if (ExecHashGetHashValue(hashtable, econtext, node->hashkeys,
+-                             false, hashtable->keepNulls, &hashvalue))
+-    {
+-		// 将新的哈希值插入该表的哈希表中
+-        ExecHashTableInsert(hashtable, slot, hashvalue);
+-        hashtable->totalTuples++;
+-    }
++	for (;;)
++	{
++		// 从 Hash 节点中取一条输入 tuple
++		slot = ExecProcNode(planNode);
++		if (TupIsNull(slot))
++			return NULL;
++
++		// 将当前要处理的 tuple 放入表达式上下文。这里必须使用子节点原始 slot，
++		// 因为 HashState 的 hashkeys 是在 Hash 节点上下文中初始化的。
++		econtext->ecxt_outertuple = slot;
++
++		// 执行哈希操作。如果 join key 中存在不能匹配的 NULL，则该 tuple
++		// 不会参与内连接，直接继续拉取下一条 tuple。
++		if (!ExecHashGetHashValue(hashtable, econtext, node->hashkeys,
++								  false, hashtable->keepNulls, &hashvalue))
++			continue;
++
++		// 将新的哈希值插入该表的哈希表中
++		ExecHashTableInsert(hashtable, slot, hashvalue);
++		hashtable->totalTuples++;
++
++		// 对称哈希连接需要用同一个 hashvalue 去探测另一侧 hash table。
++		// 注意：不要在 HashJoin 层对 Hash 返回的 MinimalTuple 重新计算 hash，
++		// 否则 hashkeys 编译时记录的 slot ops 会和运行时 slot ops 不一致。
++		node->hashvalue = hashvalue;
+ 
+-	/*
+-	 * Very important:
+-	 * Do not return the child slot directly.
+-	 * Hash node advertises ps_ResultTupleSlot as TTSOpsMinimalTuple,
+-	 * so return a slot matching that contract.
+-	 */
+-	return ExecCopySlot(node->ps.ps_ResultTupleSlot, slot);
++		/*
++		 * Very important:
++		 * Do not return the child slot directly.
++		 * Hash node advertises ps_ResultTupleSlot as TTSOpsMinimalTuple,
++		 * so return a slot matching that contract.
++		 */
++		return ExecCopySlot(node->ps.ps_ResultTupleSlot, slot);
++	}
+ }
+@@ -437,6 +447,7 @@ ExecInitHash(Hash *node, EState *estate, int eflags)
+ 	Assert(node->plan.qual == NIL);
+ 	hashstate->hashkeys =
+ 		ExecInitExprList(node->hashkeys, (PlanState *) hashstate);
++	hashstate->hashvalue = 0;
+ 
+ 	return hashstate;
+ }
+diff --git a/src/backend/executor/nodeHashjoin.c b/src/backend/executor/nodeHashjoin.c
+--- a/src/backend/executor/nodeHashjoin.c
++++ b/src/backend/executor/nodeHashjoin.c
+@@ -367,16 +367,7 @@ ExecHashJoinImpl(PlanState *pstate, bool parallel)
+ 					continue;
+ 				}
+ 
+-				econtext->ecxt_outertuple = node->hj_CurOuterTupleSlot;
+-				if (!ExecHashGetHashValue(innerHashtable, econtext,
+-										  node->hj_OuterHashKeys,
+-										  true,
+-										  false,
+-										  &hashvalue))
+-				{
+-					node->hj_JoinState = node->hj_InnerDone ? HJ_NEED_NEW_OUTER : HJ_NEED_NEW_INNER;
+-					continue;
+-				}
++				hashvalue = outerHashNode->hashvalue;
+ 
+ 				node->hj_CurHashValue = hashvalue;
+ 				ExecHashGetBucketAndBatch(innerHashtable, hashvalue,
+@@ -430,16 +421,7 @@ ExecHashJoinImpl(PlanState *pstate, bool parallel)
+ 					continue;
+ 				}
+ 
+-				econtext->ecxt_outertuple = node->hj_CurInnerTupleSlot;
+-				if (!ExecHashGetHashValue(outerHashtable, econtext,
+-										  innerHashNode->hashkeys,
+-										  false,
+-										  false,
+-										  &hashvalue))
+-				{
+-					node->hj_JoinState = node->hj_OuterDone ? HJ_NEED_NEW_INNER : HJ_NEED_NEW_OUTER;
+-					continue;
+-				}
++				hashvalue = innerHashNode->hashvalue;
+ 
+ 				node->hj_CurOuterHashValue = hashvalue;
+ 				ExecHashGetBucketAndBatch(outerHashtable, hashvalue,
