@@ -157,6 +157,7 @@ static bool ExecSymHashJoinScanBucket(HashJoinState *hjstate,
 									  HashJoinTuple *curTuple,
 									  ExprContext *econtext,
 									  bool scanningInner);
+static bool ExecSymHashJoinStartUnmatched(HashJoinState *hjstate);
 
 static bool
 ExecSymHashJoinScanBucket(HashJoinState *hjstate,
@@ -198,6 +199,30 @@ ExecSymHashJoinScanBucket(HashJoinState *hjstate,
 		}
 
 		hashTuple = hashTuple->next.unshared;
+	}
+
+	return false;
+}
+
+/*
+ * 两侧输入都耗尽后，才可以确定哪些 tuple 永远不会匹配。根据连接类型
+ * 选择需要扫描的第一张 hash table；返回 false 表示 INNER JOIN 已完成。
+ */
+static bool
+ExecSymHashJoinStartUnmatched(HashJoinState *hjstate)
+{
+	if (HJ_FILL_OUTER(hjstate))
+	{
+		ExecPrepHashTableForUnmatched(hjstate);
+		hjstate->hj_JoinState = HJ_FILL_OUTER_TUPLE;
+		return true;
+	}
+
+	if (HJ_FILL_INNER(hjstate))
+	{
+		ExecPrepHashTableForUnmatched(hjstate);
+		hjstate->hj_JoinState = HJ_FILL_INNER_TUPLES;
+		return true;
 	}
 
 	return false;
@@ -298,12 +323,10 @@ ExecHashJoinImpl(PlanState *pstate, bool parallel)
 	 */
 	ResetExprContext(econtext);
 
-	// 实验 2-2 不支持并行
+	// 实验不支持并行
 	if (parallel)
 		elog(ERROR, "parallel symmetric hash join is not supported");
 
-	if (node->js.jointype != JOIN_INNER)
-		elog(ERROR, "symmetric hash join only supports inner join");
 	/*
 	 * run the hash join state machine
 	 */
@@ -326,14 +349,14 @@ ExecHashJoinImpl(PlanState *pstate, bool parallel)
 				innerHashtable = ExecHashTableCreate(innerHashNode,
 													 node->hj_HashOperators,
 													 node->hj_Collations,
-													 false);
+													 HJ_FILL_INNER(node));
 				node->hj_InnerHashTable = innerHashtable;
 				innerHashNode->hashtable = innerHashtable;
 
 				outerHashtable = ExecHashTableCreate(outerHashNode,
 													 node->hj_HashOperators,
 													 node->hj_Collations,
-													 false);
+													 HJ_FILL_OUTER(node));
 				node->hj_OuterHashTable = outerHashtable;
 				outerHashNode->hashtable = outerHashtable;
 
@@ -350,7 +373,11 @@ ExecHashJoinImpl(PlanState *pstate, bool parallel)
 				if (node->hj_OuterDone)
 				{
 					if (node->hj_InnerDone)
-						return NULL;
+					{
+						if (!ExecSymHashJoinStartUnmatched(node))
+							return NULL;
+						continue;
+					}
 					node->hj_JoinState = HJ_NEED_NEW_INNER;
 					continue;
 				}
@@ -359,7 +386,13 @@ ExecHashJoinImpl(PlanState *pstate, bool parallel)
 				if (TupIsNull(node->hj_CurOuterTupleSlot))
 				{
 					node->hj_OuterDone = true;
-					node->hj_JoinState = node->hj_InnerDone ? HJ_NEED_NEW_OUTER : HJ_NEED_NEW_INNER;
+					if (node->hj_InnerDone)
+					{
+						if (!ExecSymHashJoinStartUnmatched(node))
+							return NULL;
+					}
+					else
+						node->hj_JoinState = HJ_NEED_NEW_INNER;
 					continue;
 				}
 
@@ -387,6 +420,17 @@ ExecHashJoinImpl(PlanState *pstate, bool parallel)
 				{
 					if (joinqual == NULL || ExecQual(joinqual, econtext))
 					{
+						/*
+						 * joinqual 决定 tuple 是否真正匹配。必须同时标记
+						 * 当前 outer tuple 和被探测到的 inner tuple，
+						 * 这样最终未匹配扫描不会重复输出任意一侧。
+						 */
+						Assert(outerHashNode->hashTuple != NULL);
+						HeapTupleHeaderSetMatch(
+							HJTUPLE_MINTUPLE(outerHashNode->hashTuple));
+						HeapTupleHeaderSetMatch(
+							HJTUPLE_MINTUPLE(node->hj_CurTuple));
+
 						if (otherqual == NULL || ExecQual(otherqual, econtext))
 							return ExecProject(node->js.ps.ps_ProjInfo);
 						else
@@ -404,7 +448,11 @@ ExecHashJoinImpl(PlanState *pstate, bool parallel)
 				if (node->hj_InnerDone)
 				{
 					if (node->hj_OuterDone)
-						return NULL;
+					{
+						if (!ExecSymHashJoinStartUnmatched(node))
+							return NULL;
+						continue;
+					}
 					node->hj_JoinState = HJ_NEED_NEW_OUTER;
 					continue;
 				}
@@ -413,7 +461,13 @@ ExecHashJoinImpl(PlanState *pstate, bool parallel)
 				if (TupIsNull(node->hj_CurInnerTupleSlot))
 				{
 					node->hj_InnerDone = true;
-					node->hj_JoinState = node->hj_OuterDone ? HJ_NEED_NEW_INNER : HJ_NEED_NEW_OUTER;
+					if (node->hj_OuterDone)
+					{
+						if (!ExecSymHashJoinStartUnmatched(node))
+							return NULL;
+					}
+					else
+						node->hj_JoinState = HJ_NEED_NEW_OUTER;
 					continue;
 				}
 
@@ -442,6 +496,13 @@ ExecHashJoinImpl(PlanState *pstate, bool parallel)
 					econtext->ecxt_innertuple = node->hj_CurInnerTupleSlot;
 					if (joinqual == NULL || ExecQual(joinqual, econtext))
 					{
+						/* 对称方向同样需要标记当前 inner 和已存在 outer。 */
+						Assert(innerHashNode->hashTuple != NULL);
+						HeapTupleHeaderSetMatch(
+							HJTUPLE_MINTUPLE(innerHashNode->hashTuple));
+						HeapTupleHeaderSetMatch(
+							HJTUPLE_MINTUPLE(node->hj_CurOuterTuple));
+
 						if (otherqual == NULL || ExecQual(otherqual, econtext))
 							return ExecProject(node->js.ps.ps_ProjInfo);
 						else
@@ -454,6 +515,50 @@ ExecHashJoinImpl(PlanState *pstate, bool parallel)
 
 				node->hj_JoinState = node->hj_OuterDone ? HJ_NEED_NEW_INNER : HJ_NEED_NEW_OUTER;
 				continue;
+
+			case HJ_FILL_OUTER_TUPLE:
+				/*
+				 * LEFT/FULL JOIN：输出 outer hash table 中没有匹配标记的
+				 * tuple，并使用全 NULL 的 inner tuple 完成投影。
+				 */
+				if (!ExecScanHashTableForUnmatched(node,
+												  outerHashtable,
+												  node->hj_OuterTupleSlot,
+												  econtext,
+												  false))
+				{
+					if (HJ_FILL_INNER(node))
+					{
+						ExecPrepHashTableForUnmatched(node);
+						node->hj_JoinState = HJ_FILL_INNER_TUPLES;
+						continue;
+					}
+					return NULL;
+				}
+
+				econtext->ecxt_innertuple = node->hj_NullInnerTupleSlot;
+				if (otherqual == NULL || ExecQual(otherqual, econtext))
+					return ExecProject(node->js.ps.ps_ProjInfo);
+				InstrCountFiltered2(node, 1);
+				break;
+
+			case HJ_FILL_INNER_TUPLES:
+				/*
+				 * RIGHT/FULL JOIN：输出 inner hash table 中没有匹配标记的
+				 * tuple，并使用全 NULL 的 outer tuple 完成投影。
+				 */
+				if (!ExecScanHashTableForUnmatched(node,
+												  innerHashtable,
+												  node->hj_HashTupleSlot,
+												  econtext,
+												  true))
+					return NULL;
+
+				econtext->ecxt_outertuple = node->hj_NullOuterTupleSlot;
+				if (otherqual == NULL || ExecQual(otherqual, econtext))
+					return ExecProject(node->js.ps.ps_ProjInfo);
+				InstrCountFiltered2(node, 1);
+				break;
 
 			default:
 				elog(ERROR, "unrecognized hashjoin state: %d",

@@ -114,13 +114,18 @@ ExecHash(PlanState *pstate)
 		// 因为 HashState 的 hashkeys 是在 Hash 节点上下文中初始化的。
 		econtext->ecxt_outertuple = slot;
 
-		// 执行哈希操作。如果 join key 中存在不能匹配的 NULL，则该 tuple
-		// 不会参与内连接，直接继续拉取下一条 tuple。
+		// 执行哈希操作。内连接不保留无法匹配的 NULL key；外连接需要输出
+		// 未匹配行时，hashtable->keepNulls 会使这类 tuple 仍进入 hash table。
 		if (!ExecHashGetHashValue(hashtable, econtext, node->hashkeys,
 								  false, hashtable->keepNulls, &hashvalue))
 			continue;
 
-		ExecHashTableInsert(hashtable, slot, hashvalue);
+		/*
+		 * 保存本次新插入的 HashJoinTuple。对称哈希外连接匹配成功时，
+		 * 除了标记被探测到的旧 tuple，还必须标记当前刚插入的 tuple，
+		 * 否则最终扫描未匹配 tuple 时会错误地再次输出它。
+		 */
+		node->hashTuple = ExecHashTableInsert(hashtable, slot, hashvalue);
 		hashtable->totalTuples++;
 
 		// 对称哈希连接需要用同一个 hashvalue 去探测另一侧 hash table。
@@ -410,6 +415,7 @@ ExecInitHash(Hash *node, EState *estate, int eflags)
 	hashstate->ps.ExecProcNode = ExecHash;
 	hashstate->hashtable = NULL;
 	hashstate->hashkeys = NIL;	/* will be set by parent HashJoin */
+	hashstate->hashTuple = NULL;
 
 	/*
 	 * Miscellaneous initialization
@@ -1634,13 +1640,14 @@ ExecParallelHashIncreaseNumBuckets(HashJoinTable hashtable)
  * case by not forcing the slot contents into minimal form; not clear if it's
  * worth the messiness required.
  */
-void
+HashJoinTuple
 ExecHashTableInsert(HashJoinTable hashtable,
 					TupleTableSlot *slot,
 					uint32 hashvalue)
 {
 	bool		shouldFree;
 	MinimalTuple tuple = ExecFetchSlotMinimalTuple(slot, &shouldFree);
+	HashJoinTuple insertedTuple = NULL;
 	int			bucketno;
 	int			batchno;
 
@@ -1677,6 +1684,7 @@ ExecHashTableInsert(HashJoinTable hashtable,
 		/* Push it onto the front of the bucket's list */
 		hashTuple->next.unshared = hashtable->buckets.unshared[bucketno];
 		hashtable->buckets.unshared[bucketno] = hashTuple;
+		insertedTuple = hashTuple;
 
 		/*
 		 * Increase the (optimal) number of buckets if we just exceeded the
@@ -1717,6 +1725,12 @@ ExecHashTableInsert(HashJoinTable hashtable,
 
 	if (shouldFree)
 		heap_free_minimal_tuple(tuple);
+
+	/*
+	 * 流水线 Hash 节点需要知道当前插入的哈希表 tuple，供对称哈希连接
+	 * 设置匹配标记。多 batch 写入临时文件时没有内存 tuple，因此返回 NULL。
+	 */
+	return insertedTuple;
 }
 
 /*
@@ -2102,16 +2116,18 @@ ExecPrepHashTableForUnmatched(HashJoinState *hjstate)
 
 /*
  * ExecScanHashTableForUnmatched
- *		scan the hash table for unmatched inner tuples
+ *		scan either hash table for unmatched tuples
  *
- * On success, the inner tuple is stored into hjstate->hj_CurTuple and
- * econtext->ecxt_innertuple, using hjstate->hj_HashTupleSlot as the slot
- * for the latter.
+ * On success, the tuple is stored into hjstate->hj_CurTuple and the
+ * expression-context side selected by scanningInner.
  */
 bool
-ExecScanHashTableForUnmatched(HashJoinState *hjstate, ExprContext *econtext)
+ExecScanHashTableForUnmatched(HashJoinState *hjstate,
+							  HashJoinTable hashtable,
+							  TupleTableSlot *tupleSlot,
+							  ExprContext *econtext,
+							  bool scanningInner)
 {
-	HashJoinTable hashtable = hjstate->hj_InnerHashTable;
 	HashJoinTuple hashTuple = hjstate->hj_CurTuple;
 
 	for (;;)
@@ -2142,13 +2158,20 @@ ExecScanHashTableForUnmatched(HashJoinState *hjstate, ExprContext *econtext)
 		{
 			if (!HeapTupleHeaderHasMatch(HJTUPLE_MINTUPLE(hashTuple)))
 			{
-				TupleTableSlot *inntuple;
+				TupleTableSlot *unmatchedTuple;
 
-				/* insert hashtable's tuple into exec slot */
-				inntuple = ExecStoreMinimalTuple(HJTUPLE_MINTUPLE(hashTuple),
-												 hjstate->hj_HashTupleSlot,
-												 false);	/* do not pfree */
-				econtext->ecxt_innertuple = inntuple;
+				/*
+				 * 对称哈希连接的两张 hash table 都可能需要输出未匹配
+				 * tuple，因此由调用方指定目标 slot 以及 tuple 所属侧。
+				 */
+				unmatchedTuple =
+					ExecStoreMinimalTuple(HJTUPLE_MINTUPLE(hashTuple),
+										 tupleSlot,
+										 false);	/* do not pfree */
+				if (scanningInner)
+					econtext->ecxt_innertuple = unmatchedTuple;
+				else
+					econtext->ecxt_outertuple = unmatchedTuple;
 
 				/*
 				 * Reset temp memory each time; although this function doesn't

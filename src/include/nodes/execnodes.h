@@ -2292,6 +2292,7 @@ typedef struct HashState
 	HashJoinTable hashtable;	/* hash table for the hashjoin */
 	List	   *hashkeys;		/* list of ExprState nodes */
 	uint32		hashvalue;		/* 由 ExecHash 返回的哈希值，以便复用*/
+	HashJoinTuple hashTuple;	/* ExecHash 本次插入的哈希表元组 */
 
 	SharedHashInfo *shared_info;	/* one entry per worker */
 	HashInstrumentation *hinstrument;	/* this worker's entry */
