@@ -117,7 +117,8 @@ ExecHash(PlanState *pstate)
 		// 执行哈希操作。内连接不保留无法匹配的 NULL key；外连接需要输出
 		// 未匹配行时，hashtable->keepNulls 会使这类 tuple 仍进入 hash table。
 		if (!ExecHashGetHashValue(hashtable, econtext, node->hashkeys,
-								  false, hashtable->keepNulls, &hashvalue))
+								  node->hashOuter,
+								  hashtable->keepNulls, &hashvalue))
 			continue;
 
 		/*
@@ -416,6 +417,7 @@ ExecInitHash(Hash *node, EState *estate, int eflags)
 	hashstate->hashtable = NULL;
 	hashstate->hashkeys = NIL;	/* will be set by parent HashJoin */
 	hashstate->hashTuple = NULL;
+	hashstate->hashOuter = false;
 
 	/*
 	 * Miscellaneous initialization
@@ -517,6 +519,16 @@ ExecHashTableCreate(HashState *state, List *hashOperators, List *hashCollations,
 							&space_allowed,
 							&nbuckets, &nbatch, &num_skew_mcvs);
 
+	/*
+	 * 实验中的对称哈希连接要求两侧 hash table 在整个连接期间始终驻留
+	 * 内存。复杂查询的行数估计或较小的 work_mem 仍可能让 PostgreSQL
+	 * 选择多个 batch；那会把一部分 tuple 写入临时文件，使流水线双向
+	 * 探测无法看到完整的另一侧 hash table。因此串行执行时强制使用
+	 * single-batch，并在下方关闭运行时的动态 batch 扩展。
+	 */
+	if (state->parallel_state == NULL)
+		nbatch = 1;
+
 	/* nbuckets must be a power of 2 */
 	log2_nbuckets = my_log2(nbuckets);
 	Assert(nbuckets == (1 << log2_nbuckets));
@@ -545,7 +557,11 @@ ExecHashTableCreate(HashState *state, List *hashOperators, List *hashCollations,
 	hashtable->curbatch = 0;
 	hashtable->nbatch_original = nbatch;
 	hashtable->nbatch_outstart = nbatch;
-	hashtable->growEnabled = true;
+	/*
+	 * 对称哈希连接不实现 batch 文件的回读状态机。关闭扩展后，即使
+	 * 实际数据量超过估计或 work_mem，也继续把 tuple 保留在当前表中。
+	 */
+	hashtable->growEnabled = (state->parallel_state != NULL);
 	hashtable->totalTuples = 0;
 	hashtable->partialTuples = 0;
 	hashtable->skewTuples = 0;

@@ -211,17 +211,22 @@ ExecSymHashJoinScanBucket(HashJoinState *hjstate,
 static bool
 ExecSymHashJoinStartUnmatched(HashJoinState *hjstate)
 {
-	if (HJ_FILL_OUTER(hjstate))
-	{
-		ExecPrepHashTableForUnmatched(hjstate);
-		hjstate->hj_JoinState = HJ_FILL_OUTER_TUPLE;
-		return true;
-	}
-
+	/*
+	 * 与课程提供的对称哈希参考实现保持一致：FULL JOIN 先填充 inner
+	 * hash table，再填充 outer hash table。虽然没有 ORDER BY 的 SQL
+	 * 不保证顺序，但 LIMIT 等上层节点会观察到执行器的输出次序。
+	 */
 	if (HJ_FILL_INNER(hjstate))
 	{
 		ExecPrepHashTableForUnmatched(hjstate);
 		hjstate->hj_JoinState = HJ_FILL_INNER_TUPLES;
+		return true;
+	}
+
+	if (HJ_FILL_OUTER(hjstate))
+	{
+		ExecPrepHashTableForUnmatched(hjstate);
+		hjstate->hj_JoinState = HJ_FILL_OUTER_TUPLE;
 		return true;
 	}
 
@@ -313,6 +318,13 @@ ExecHashJoinImpl(PlanState *pstate, bool parallel)
 	// 计划的两边都应该是 Hash 节点
 	innerHashNode = (HashState *) innerPlanState(node);
 	outerHashNode = (HashState *) outerPlanState(node);
+	/*
+	 * Hash 操作符左右两侧的数据类型可能不同，例如 text = name。
+	 * 两侧 Hash 节点必须分别调用对应类型的哈希函数，否则同值会得到
+	 * 不同或无效的 hash value，复杂跨类型连接就会漏掉匹配。
+	 */
+	innerHashNode->hashOuter = false;
+	outerHashNode->hashOuter = true;
 	innerHashtable = node->hj_InnerHashTable;
 	outerHashtable = node->hj_OuterHashTable;
 	econtext = node->js.ps.ps_ExprContext;
@@ -366,7 +378,11 @@ ExecHashJoinImpl(PlanState *pstate, bool parallel)
 				node->hj_CurInnerTupleSlot = NULL;
 				node->hj_CurTuple = NULL;
 				node->hj_CurOuterTuple = NULL;
-				node->hj_JoinState = HJ_NEED_NEW_OUTER;
+				/*
+				 * 课程参考实现从 inner 输入开始，再在两侧之间交替拉取。
+				 * 保持相同起点可使 LIMIT 等顺序敏感的复杂计划结果一致。
+				 */
+				node->hj_JoinState = HJ_NEED_NEW_INNER;
 				continue;
 
 			case HJ_NEED_NEW_OUTER:
@@ -431,10 +447,28 @@ ExecHashJoinImpl(PlanState *pstate, bool parallel)
 						HeapTupleHeaderSetMatch(
 							HJTUPLE_MINTUPLE(node->hj_CurTuple));
 
+						/*
+						 * SEMI JOIN 对当前 outer 只输出第一次匹配；ANTI JOIN
+						 * 遇到任意匹配后不输出该 outer。当前方向处理的是刚
+						 * 拉取的 outer，因此可以直接结束它的 bucket 扫描。
+						 */
+						if (node->js.jointype == JOIN_ANTI)
+						{
+							node->hj_JoinState =
+								node->hj_InnerDone ? HJ_NEED_NEW_OUTER : HJ_NEED_NEW_INNER;
+							continue;
+						}
+						if (node->js.jointype == JOIN_SEMI)
+							node->hj_JoinState =
+								node->hj_InnerDone ? HJ_NEED_NEW_OUTER : HJ_NEED_NEW_INNER;
+
 						if (otherqual == NULL || ExecQual(otherqual, econtext))
 							return ExecProject(node->js.ps.ps_ProjInfo);
 						else
 							InstrCountFiltered2(node, 1);
+
+						if (node->js.jointype == JOIN_SEMI)
+							continue;
 					}
 					else
 						InstrCountFiltered1(node, 1);
@@ -494,6 +528,17 @@ ExecHashJoinImpl(PlanState *pstate, bool parallel)
 											  false))
 				{
 					econtext->ecxt_innertuple = node->hj_CurInnerTupleSlot;
+
+					/*
+					 * 一个较早到达的 outer 可能已经被其他 inner 匹配。
+					 * SEMI/ANTI JOIN 都只关心是否存在匹配，不能再次处理。
+					 */
+					if ((node->js.jointype == JOIN_SEMI ||
+						 node->js.jointype == JOIN_ANTI) &&
+						HeapTupleHeaderHasMatch(
+							HJTUPLE_MINTUPLE(node->hj_CurOuterTuple)))
+						break;
+
 					if (joinqual == NULL || ExecQual(joinqual, econtext))
 					{
 						/* 对称方向同样需要标记当前 inner 和已存在 outer。 */
@@ -502,6 +547,13 @@ ExecHashJoinImpl(PlanState *pstate, bool parallel)
 							HJTUPLE_MINTUPLE(innerHashNode->hashTuple));
 						HeapTupleHeaderSetMatch(
 							HJTUPLE_MINTUPLE(node->hj_CurOuterTuple));
+
+						/*
+						 * ANTI JOIN 只记录匹配并继续检查该 inner 能匹配的
+						 * 其他 outer；最终填充阶段只输出没有标记的 outer。
+						 */
+						if (node->js.jointype == JOIN_ANTI)
+							break;
 
 						if (otherqual == NULL || ExecQual(otherqual, econtext))
 							return ExecProject(node->js.ps.ps_ProjInfo);
@@ -526,15 +578,7 @@ ExecHashJoinImpl(PlanState *pstate, bool parallel)
 												  node->hj_OuterTupleSlot,
 												  econtext,
 												  false))
-				{
-					if (HJ_FILL_INNER(node))
-					{
-						ExecPrepHashTableForUnmatched(node);
-						node->hj_JoinState = HJ_FILL_INNER_TUPLES;
-						continue;
-					}
 					return NULL;
-				}
 
 				econtext->ecxt_innertuple = node->hj_NullInnerTupleSlot;
 				if (otherqual == NULL || ExecQual(otherqual, econtext))
@@ -552,7 +596,15 @@ ExecHashJoinImpl(PlanState *pstate, bool parallel)
 												  node->hj_HashTupleSlot,
 												  econtext,
 												  true))
+				{
+					if (HJ_FILL_OUTER(node))
+					{
+						ExecPrepHashTableForUnmatched(node);
+						node->hj_JoinState = HJ_FILL_OUTER_TUPLE;
+						continue;
+					}
 					return NULL;
+				}
 
 				econtext->ecxt_outertuple = node->hj_NullOuterTupleSlot;
 				if (otherqual == NULL || ExecQual(otherqual, econtext))
@@ -1295,78 +1347,57 @@ ExecHashJoinGetSavedTuple(HashJoinState *hjstate,
 void
 ExecReScanHashJoin(HashJoinState *node)
 {
+	HashState  *innerHashNode = castNode(HashState, innerPlanState(node));
+	HashState  *outerHashNode = castNode(HashState, outerPlanState(node));
+
 	/*
-	 * In a multi-batch join, we currently have to do rescans the hard way,
-	 * primarily because batch temp files may have already been released. But
-	 * if it's a single-batch join, and there is no parameter change for the
-	 * inner subnode, then we can just re-use the existing hash table without
-	 * rebuilding it.
+	 * 原始 Hash Join 的重扫逻辑只管理 inner hash table，并尝试复用它。
+	 * 对称哈希连接的两侧输入都已被消费并写入各自 hash table，因此重扫
+	 * 时必须同时销毁两张表并重新拉取两侧输入。否则会在 BUILD 状态遇到
+	 * 残留表，或把上一次执行的 tuple 与 match 标记混入本次结果。
 	 */
 	if (node->hj_InnerHashTable != NULL)
 	{
-		if (node->hj_InnerHashTable->nbatch == 1 &&
-			node->js.ps.righttree->chgParam == NULL)
-		{
-			/*
-			 * Okay to reuse the hash table; needn't rescan inner, either.
-			 *
-			 * However, if it's a right/full join, we'd better reset the
-			 * inner-tuple match flags contained in the table.
-			 */
-			if (HJ_FILL_INNER(node))
-				ExecHashTableResetMatchFlags(node->hj_InnerHashTable);
-
-			/*
-			 * Also, we need to reset our state about the emptiness of the
-			 * outer relation, so that the new scan of the outer will update
-			 * it correctly if it turns out to be empty this time. (There's no
-			 * harm in clearing it now because ExecHashJoin won't need the
-			 * info.  In the other cases, where the hash table doesn't exist
-			 * or we are destroying it, we leave this state alone because
-			 * ExecHashJoin will need it the first time through.)
-			 */
-			node->hj_OuterNotEmpty = false;
-
-			/* ExecHashJoin can skip the BUILD_HASHTABLE step */
-			node->hj_JoinState = HJ_NEED_NEW_OUTER;
-		}
-		else
-		{
-			/* must destroy and rebuild hash table */
-			HashState  *hashNode = castNode(HashState, innerPlanState(node));
-
-			/* for safety, be sure to clear child plan node's pointer too */
-			Assert(hashNode->hashtable == node->hj_InnerHashTable);
-			hashNode->hashtable = NULL;
-
-			ExecHashTableDestroy(node->hj_InnerHashTable);
-			node->hj_InnerHashTable = NULL;
-			node->hj_JoinState = HJ_BUILD_HASHTABLE;
-
-			/*
-			 * if chgParam of subnode is not null then plan will be re-scanned
-			 * by first ExecProcNode.
-			 */
-			if (node->js.ps.righttree->chgParam == NULL)
-				ExecReScan(node->js.ps.righttree);
-		}
+		Assert(innerHashNode->hashtable == node->hj_InnerHashTable);
+		innerHashNode->hashtable = NULL;
+		innerHashNode->hashTuple = NULL;
+		ExecHashTableDestroy(node->hj_InnerHashTable);
+		node->hj_InnerHashTable = NULL;
 	}
 
-	/* Always reset intra-tuple state */
+	if (node->hj_OuterHashTable != NULL)
+	{
+		Assert(outerHashNode->hashtable == node->hj_OuterHashTable);
+		outerHashNode->hashtable = NULL;
+		outerHashNode->hashTuple = NULL;
+		ExecHashTableDestroy(node->hj_OuterHashTable);
+		node->hj_OuterHashTable = NULL;
+	}
+
+	node->hj_JoinState = HJ_BUILD_HASHTABLE;
+	node->hj_OuterDone = false;
+	node->hj_InnerDone = false;
+	node->hj_CurOuterTupleSlot = NULL;
+	node->hj_CurInnerTupleSlot = NULL;
 	node->hj_CurHashValue = 0;
 	node->hj_CurBucketNo = 0;
 	node->hj_CurSkewBucketNo = INVALID_SKEW_BUCKET_NO;
 	node->hj_CurTuple = NULL;
-
+	node->hj_CurOuterHashValue = 0;
+	node->hj_CurOuterBucketNo = 0;
+	node->hj_CurOuterTuple = NULL;
 	node->hj_MatchedOuter = false;
+	node->hj_OuterNotEmpty = false;
 	node->hj_FirstOuterTupleSlot = NULL;
 
 	/*
-	 * if chgParam of subnode is not null then plan will be re-scanned by
-	 * first ExecProcNode.
+	 * chgParam 非空的子节点会在下一次 ExecProcNode 时自动重扫；其他
+	 * 子节点需要在这里显式回到起点。
 	 */
 	if (node->js.ps.lefttree->chgParam == NULL)
 		ExecReScan(node->js.ps.lefttree);
+	if (node->js.ps.righttree->chgParam == NULL)
+		ExecReScan(node->js.ps.righttree);
 }
 
 void
