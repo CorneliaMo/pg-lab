@@ -774,10 +774,33 @@ try_hashjoin_path(PlannerInfo *root, //将新的路径加入到joinrel中，之�
 		bms_free(required_outer);
 	}
 
-	//在这里添加你的实现
-	//可以阅读本文件的751行～775行来理解如何创建一个可行路径并加入路径集合中
-	//需要调用create_symhashjoin_path来创建一个symhashjoin路径
-	
+	/*
+	 * 在普通 HashJoin 之外追加 SymHashJoin 候选路径。required_outer 可能
+	 * 已经在上面 add_path_precheck 失败分支被释放，所以这里重新计算。
+	 */
+	required_outer = calc_non_nestloop_required_outer(outer_path, inner_path);
+	initial_cost_symhashjoin(root, &workspace, jointype, hashclauses,
+							 outer_path, inner_path, extra, false);
+
+	if (add_path_precheck(joinrel,
+						  workspace.startup_cost, workspace.total_cost,
+						  NIL, required_outer))
+	{
+		add_path(joinrel, (Path *)
+				 create_symhashjoin_path(root,
+										joinrel,
+										jointype,
+										&workspace,
+										extra,
+										outer_path,
+										inner_path,
+										false,
+										extra->restrictlist,
+										required_outer,
+										hashclauses));
+	}
+	else
+		bms_free(required_outer);
 }
 
 /*

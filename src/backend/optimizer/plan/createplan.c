@@ -1018,7 +1018,14 @@ create_join_plan(PlannerInfo *root, JoinPath *best_path)
 			plan = (Plan *) create_hashjoin_plan(root,
 												 (HashPath *) best_path);
 			break;
-		//在此处添加你的实现。你需要在这里调用create_symhashjoin_plan函数来创建一个symhashjoin_plan
+		case T_SymHashJoin:
+			/*
+			 * SymHashJoin 使用单独的路径类型，但计划节点仍复用 HashJoin。
+			 * 这里分派到 create_symhashjoin_plan 创建两侧 Hash 子计划。
+			 */
+			plan = (Plan *) create_symhashjoin_plan(root,
+													(HashPath *) best_path);
+			break;
 		case T_NestLoop:
 			plan = (Plan *) create_nestloop_plan(root,
 												 (NestPath *) best_path);
@@ -4382,11 +4389,103 @@ static HashJoin *
 create_symhashjoin_plan(PlannerInfo *root,
 					 HashPath *best_path) 
 {
-	//编程要点和注意事项
-	//hashjoin需要调用make_hash函数将inner_plan转化为hash_plan类型，而symHashjoin需要将二者都转化为hash_plan类型
-	//makeHashjoin函数是修改过的，添加了一个判定参数，用于判定当前生成的plan类型是Hashjoin还是symHashjoin
-	//在此处添加你的实现,可以参照create_hashjoin_plan
+	HashJoin   *join_plan;
+	Hash	   *outer_hash_plan;
+	Hash	   *inner_hash_plan;
+	Plan	   *outer_plan;
+	Plan	   *inner_plan;
+	List	   *tlist = build_path_tlist(root, &best_path->jpath.path);
+	List	   *joinclauses;
+	List	   *otherclauses;
+	List	   *hashclauses;
+	List	   *hashoperators = NIL;
+	List	   *hashcollations = NIL;
+	List	   *inner_hashkeys = NIL;
+	List	   *outer_hashkeys = NIL;
+	ListCell   *lc;
 
+	/*
+	 * SymHashJoin 两侧都要进入 hash table，因此 outer 和 inner 都包装
+	 * Hash 节点。实验忽略 multi-batch，仍使用小 tlist 减少存储成本。
+	 */
+	outer_plan = create_plan_recurse(root, best_path->jpath.outerjoinpath,
+									 CP_SMALL_TLIST);
+	inner_plan = create_plan_recurse(root, best_path->jpath.innerjoinpath,
+									 CP_SMALL_TLIST);
+
+	joinclauses = order_qual_clauses(root, best_path->jpath.joinrestrictinfo);
+	if (IS_OUTER_JOIN(best_path->jpath.jointype))
+	{
+		extract_actual_join_clauses(joinclauses,
+									best_path->jpath.path.parent->relids,
+									&joinclauses, &otherclauses);
+	}
+	else
+	{
+		joinclauses = extract_actual_clauses(joinclauses, false);
+		otherclauses = NIL;
+	}
+
+	hashclauses = get_actual_clauses(best_path->path_hashclauses);
+	joinclauses = list_difference(joinclauses, hashclauses);
+
+	if (best_path->jpath.path.param_info)
+	{
+		joinclauses = (List *)
+			replace_nestloop_params(root, (Node *) joinclauses);
+		otherclauses = (List *)
+			replace_nestloop_params(root, (Node *) otherclauses);
+	}
+
+	hashclauses = get_switched_clauses(best_path->path_hashclauses,
+									   best_path->jpath.outerjoinpath->parent->relids);
+
+	foreach(lc, hashclauses)
+	{
+		OpExpr	   *hclause = lfirst_node(OpExpr, lc);
+
+		hashoperators = lappend_oid(hashoperators, hclause->opno);
+		hashcollations = lappend_oid(hashcollations, hclause->inputcollid);
+		outer_hashkeys = lappend(outer_hashkeys, linitial(hclause->args));
+		inner_hashkeys = lappend(inner_hashkeys, lsecond(hclause->args));
+	}
+
+	/*
+	 * 普通 HashJoin 只对 inner 调用 make_hash；SymHashJoin 需要两侧
+	 * 流水线插入和探测，因此 outer 也必须是 Hash plan。
+	 */
+	outer_hash_plan = make_hash(outer_plan,
+								outer_hashkeys,
+								InvalidOid,
+								InvalidAttrNumber,
+								false);
+	inner_hash_plan = make_hash(inner_plan,
+								inner_hashkeys,
+								InvalidOid,
+								InvalidAttrNumber,
+								false);
+
+	copy_plan_costsize(&outer_hash_plan->plan, outer_plan);
+	outer_hash_plan->plan.startup_cost = outer_hash_plan->plan.total_cost;
+	copy_plan_costsize(&inner_hash_plan->plan, inner_plan);
+	inner_hash_plan->plan.startup_cost = inner_hash_plan->plan.total_cost;
+
+	join_plan = make_hashjoin(tlist,
+							  joinclauses,
+							  otherclauses,
+							  hashclauses,
+							  hashoperators,
+							  hashcollations,
+							  outer_hashkeys,
+							  (Plan *) outer_hash_plan,
+							  (Plan *) inner_hash_plan,
+							  best_path->jpath.jointype,
+							  best_path->jpath.inner_unique,
+							  true);
+
+	copy_generic_path_info(&join_plan->join.plan, &best_path->jpath.path);
+
+	return join_plan;
 }
 
 static HashJoin *

@@ -91,8 +91,8 @@ ExecSymHashJoin(PlanState *pstate)	//在此处添加你的实现，可以参照E
 			case HJ_BUILD_HASHTABLE:
  
  
-				Assert(innerhashtable == NULL);
-				Assert(outerhashtable == NULL);
+				Assert(innerHashtable == NULL);
+				Assert(outerHashtable == NULL);
 				/*
 				 * Create the hash table.  If using Parallel Hash, then
 				 * whoever gets here first will create the hash table and any

@@ -81,6 +81,16 @@ static bool ExecParallelHashTuplePrealloc(HashJoinTable hashtable,
 static void ExecParallelHashMergeCounters(HashJoinTable hashtable);
 static void ExecParallelHashCloseBatchAccessors(HashJoinTable hashtable);
 
+/*
+ * SymHashJoin 会把 Hash 节点作为流水线节点调用。Hash 节点返回给父节点
+ * 的 slot 需要是自己的 result slot，但 HashState 的 hashkeys 仍然是按
+ * 子节点原始 slot 初始化的。这里记录最近一次 ExecHash() 的两种 slot
+ * 视图，供紧接着的 ExecHashGetHashValue() 计算 hashkeys 时切回原始
+ * child slot。
+ */
+static TupleTableSlot *symhash_last_hash_slot = NULL;
+static TupleTableSlot *symhash_last_child_slot = NULL;
+
 
 /* ----------------------------------------------------------------
  *		ExecHash
@@ -157,6 +167,20 @@ ExecHash(PlanState *pstate)
 		hashtable->spacePeak = hashtable->spaceUsed;
  
 	hashtable->partialTuples = hashtable->totalTuples;
+
+	/*
+	 * SymHashJoin 会把 Hash 节点当作可流水返回 tuple 的 PlanState 使用。
+	 * 上层表达式在初始化时看到的是 Hash 节点自己的 result slot
+	 * (TTSOpsMinimalTuple)，如果这里直接返回子节点的原始 scan slot，
+	 * ExecInterpExpr 会因为 fetch kind 和 slot ops 不一致而触发断言。
+	 * 因此：hash 计算和插入仍使用子节点 slot，返回给上层前再复制到
+	 * Hash 节点自己的 minimal slot。
+	 */
+	slot = ExecStoreMinimalTuple(ExecCopySlotMinimalTuple(slot),
+								 node->ps.ps_ResultTupleSlot,
+								 true);
+	symhash_last_hash_slot = slot;
+	symhash_last_child_slot = econtext->ecxt_outertuple;
 	return slot;
 }
 
@@ -1867,6 +1891,7 @@ ExecHashGetHashValue(HashJoinTable hashtable,
 	ListCell   *hk;
 	int			i = 0;
 	MemoryContext oldContext;
+	TupleTableSlot *saved_outertuple = NULL;
 
 	/*
 	 * We reset the eval context each time to reclaim any memory leaked in the
@@ -1880,6 +1905,20 @@ ExecHashGetHashValue(HashJoinTable hashtable,
 		hashfunctions = hashtable->outer_hashfunctions;
 	else
 		hashfunctions = hashtable->inner_hashfunctions;
+
+	/*
+	 * ExecHash() 返回给 SymHashJoin 的是 Hash 节点 result slot，但
+	 * HashState->hashkeys 是按 Hash 子节点的原始 slot 编译的。若当前
+	 * 正在对刚返回的 Hash slot 重新计算另一侧 hash table 的 hash 值，
+	 * 临时切回原始 child slot，计算完成后再恢复 join econtext。
+	 */
+	if (outer_tuple &&
+		econtext->ecxt_outertuple == symhash_last_hash_slot &&
+		symhash_last_child_slot != NULL)
+	{
+		saved_outertuple = econtext->ecxt_outertuple;
+		econtext->ecxt_outertuple = symhash_last_child_slot;
+	}
 
 	foreach(hk, hashkeys)
 	{
@@ -1912,6 +1951,8 @@ ExecHashGetHashValue(HashJoinTable hashtable,
 		{
 			if (hashtable->hashStrict[i] && !keep_nulls)
 			{
+				if (saved_outertuple != NULL)
+					econtext->ecxt_outertuple = saved_outertuple;
 				MemoryContextSwitchTo(oldContext);
 				return false;	/* cannot match */
 			}
@@ -1930,6 +1971,8 @@ ExecHashGetHashValue(HashJoinTable hashtable,
 	}
 
 	MemoryContextSwitchTo(oldContext);
+	if (saved_outertuple != NULL)
+		econtext->ecxt_outertuple = saved_outertuple;
 
 	*hashvalue = hashkey;
 	return true;
@@ -2011,13 +2054,59 @@ ExecScanHashBucket(HashJoinState *hjstate,
 	* otherwise scan the standard hashtable bucket.
 	*/
 	if(hjstate->isSymHashJoin){ 
-		//在这里添加你的实现
-		//实现symHashjoin扫描hash桶的算法
-		//可以参照hashjoin扫描hash桶的算法
-		//需要参考hjstate数据结构
-		//要点在于确定正确的hash表、hash元组和hashvalue
+		TupleTableSlot *slot;
+
+		/*
+		 * scanBucket=true 表示当前 outer tuple 探测 inner hash table；
+		 * false 表示当前 inner tuple 反向探测 outer hash table。
+		 */
+		if (hjstate->scanBucket)
+		{
+			hashtable = hjstate->hj_HashTable;
+			hashTuple = hjstate->hj_CurTuple;
+			hashvalue = hjstate->hj_CurHashValue;
+			slot = hjstate->hj_HashTupleSlot;
 		}
-	}else{ //如果是hashjoin，应该利用原有的扫描hash桶算法
+		else
+		{
+			hashtable = hjstate->hj_outerHashTable;
+			hashTuple = hjstate->hj_CurOutTuple;
+			hashvalue = hjstate->hj_CurOutHashValue;
+			slot = hjstate->hj_OuterTupleSlot;
+		}
+
+		if (hashTuple != NULL)
+			hashTuple = hashTuple->next.unshared;
+		else
+			hashTuple = hashtable->buckets.unshared[hjstate->hj_CurBucketNo];
+
+		while (hashTuple != NULL)
+		{
+			if (hashTuple->hashvalue == hashvalue)
+			{
+				TupleTableSlot *matched;
+
+				matched = ExecStoreMinimalTuple(HJTUPLE_MINTUPLE(hashTuple),
+											   slot, false);
+				if (hjstate->scanBucket)
+					econtext->ecxt_innertuple = matched;
+				else
+					econtext->ecxt_outertuple = matched;
+
+				if (ExecQualAndReset(hjclauses, econtext))
+				{
+					if (hjstate->scanBucket)
+						hjstate->hj_CurTuple = hashTuple;
+					else
+						hjstate->hj_CurOutTuple = hashTuple;
+					return true;
+				}
+			}
+			hashTuple = hashTuple->next.unshared;
+		}
+	}
+	else
+	{ //如果是hashjoin，应该利用原有的扫描hash桶算法
 		if (hashTuple != NULL)
 			hashTuple = hashTuple->next.unshared;
 		else if (hjstate->hj_CurSkewBucketNo != INVALID_SKEW_BUCKET_NO)

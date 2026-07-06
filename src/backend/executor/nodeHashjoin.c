@@ -781,8 +781,15 @@ ExecEndHashJoin(HashJoinState *node) //为防止内存泄漏，需要将额外�
 		node->hj_HashTable = NULL;
 	}
 
-	//在这里添加你的实现
-	//回收外部hash表
+	/*
+	 * SymHashJoin 会额外维护 outer hash table。普通 HashJoin 该指针为
+	 * NULL，因此可以在 ExecEndHashJoin 中统一判断并释放。
+	 */
+	if (node->hj_outerHashTable)
+	{
+		ExecHashTableDestroy(node->hj_outerHashTable);
+		node->hj_outerHashTable = NULL;
+	}
 
 	/*
 	 * Free the exprcontext
