@@ -91,57 +91,73 @@ static void ExecParallelHashCloseBatchAccessors(HashJoinTable hashtable);
 static TupleTableSlot *
 ExecHash(PlanState *pstate)
 {
+	HashState  *node = (HashState *) pstate;
+	PlanState  *outerNode;
+	List	   *hashkeys;
+	HashJoinTable hashtable;
+	TupleTableSlot *slot;
 	ExprContext *econtext;
-
-	HashState *node = castNode(HashState, pstate);
-	// Postgres 通常会把 Plan 节点的第一个子节点放入 outerPlan / leftTree
-	// 而 Hash Plan 只有一个子节点，因此只在 outerPlan 中
-	PlanState *planNode = outerPlanState(node);
-    HashJoinTable hashtable = node->hashtable;
-    TupleTableSlot *slot;
-    uint32 hashvalue;
-
+	uint32		hashvalue;
+ 
+	/*
+	 * get state info from node
+	 */
+	outerNode = outerPlanState(node);
+	hashtable = node->hashtable;
+ 
+	/*
+	 * set expression context
+	 */
+	hashkeys = node->hashkeys;
 	econtext = node->ps.ps_ExprContext;
-
-	for (;;)
+ 
+	/*
+	 * Get all tuples from the node below the Hash node and insert into the
+	 * hash table (or temp files).
+	 */
+	slot = ExecProcNode(outerNode);
+	if (TupIsNull(slot))
+		return NULL;
+		/* We have to compute the hash value */
+	econtext->ecxt_outertuple = slot;
+	if (ExecHashGetHashValue(hashtable, econtext, hashkeys,
+							 false, hashtable->keepNulls,
+							 &hashvalue))
 	{
-		// 从 Hash 节点中取一条输入 tuple
-		slot = ExecProcNode(planNode);
-		if (TupIsNull(slot))
-			return NULL;
-
-		// 将当前要处理的 tuple 放入表达式上下文。这里必须使用子节点原始 slot，
-		// 因为 HashState 的 hashkeys 是在 Hash 节点上下文中初始化的。
-		econtext->ecxt_outertuple = slot;
-
-		// 执行哈希操作。内连接不保留无法匹配的 NULL key；外连接需要输出
-		// 未匹配行时，hashtable->keepNulls 会使这类 tuple 仍进入 hash table。
-		if (!ExecHashGetHashValue(hashtable, econtext, node->hashkeys,
-								  node->hashOuter,
-								  hashtable->keepNulls, &hashvalue))
-			continue;
-
-		/*
-		 * 保存本次新插入的 HashJoinTuple。对称哈希外连接匹配成功时，
-		 * 除了标记被探测到的旧 tuple，还必须标记当前刚插入的 tuple，
-		 * 否则最终扫描未匹配 tuple 时会错误地再次输出它。
-		 */
-		node->hashTuple = ExecHashTableInsert(hashtable, slot, hashvalue);
-		hashtable->totalTuples++;
-
-		// 对称哈希连接需要用同一个 hashvalue 去探测另一侧 hash table。
-		// 注意：不要在 HashJoin 层对 Hash 返回的 MinimalTuple 重新计算 hash，
-		// 否则 hashkeys 编译时记录的 slot ops 会和运行时 slot ops 不一致。
-		node->hashvalue = hashvalue;
-
-		/*
-		 * Very important:
-		 * Do not return the child slot directly.
-		 * Hash node advertises ps_ResultTupleSlot as TTSOpsMinimalTuple,
-		 * so return a slot matching that contract.
-		 */
-		return ExecCopySlot(node->ps.ps_ResultTupleSlot, slot);
+		int			bucketNumber;
+		bucketNumber = ExecHashGetSkewBucket(hashtable, hashvalue);
+		if (bucketNumber != INVALID_SKEW_BUCKET_NO)
+		{
+			/* It's a skew tuple, so put it into that hash table */
+			ExecHashSkewTableInsert(hashtable, slot, hashvalue,
+									bucketNumber);
+			hashtable->skewTuples += 1;
+		}
+		else
+		{
+				/* Not subject to skew optimization, so insert normally */
+			ExecHashTableInsert(hashtable, slot, hashvalue);
+ 
+		}
+		hashtable->totalTuples += 1;
+		node->curInsertHashValue = hashvalue;
+		node->insertTupleValueEqulNull = false;
+	}else{
+		node->insertTupleValueEqulNull = true;
 	}
+ 
+ 
+	/* resize the hash table if needed (NTUP_PER_BUCKET exceeded) */
+	if (hashtable->nbuckets != hashtable->nbuckets_optimal)
+		ExecHashIncreaseNumBuckets(hashtable);
+ 
+	/* Account for the buckets in spaceUsed (reported in EXPLAIN ANALYZE) */
+	hashtable->spaceUsed += sizeof(HashJoinTuple);
+	if (hashtable->spaceUsed > hashtable->spacePeak)
+		hashtable->spacePeak = hashtable->spaceUsed;
+ 
+	hashtable->partialTuples = hashtable->totalTuples;
+	return slot;
 }
 
 /* ----------------------------------------------------------------
@@ -416,8 +432,6 @@ ExecInitHash(Hash *node, EState *estate, int eflags)
 	hashstate->ps.ExecProcNode = ExecHash;
 	hashstate->hashtable = NULL;
 	hashstate->hashkeys = NIL;	/* will be set by parent HashJoin */
-	hashstate->hashTuple = NULL;
-	hashstate->hashOuter = false;
 
 	/*
 	 * Miscellaneous initialization
@@ -519,16 +533,6 @@ ExecHashTableCreate(HashState *state, List *hashOperators, List *hashCollations,
 							&space_allowed,
 							&nbuckets, &nbatch, &num_skew_mcvs);
 
-	/*
-	 * 实验中的对称哈希连接要求两侧 hash table 在整个连接期间始终驻留
-	 * 内存。复杂查询的行数估计或较小的 work_mem 仍可能让 PostgreSQL
-	 * 选择多个 batch；那会把一部分 tuple 写入临时文件，使流水线双向
-	 * 探测无法看到完整的另一侧 hash table。因此串行执行时强制使用
-	 * single-batch，并在下方关闭运行时的动态 batch 扩展。
-	 */
-	if (state->parallel_state == NULL)
-		nbatch = 1;
-
 	/* nbuckets must be a power of 2 */
 	log2_nbuckets = my_log2(nbuckets);
 	Assert(nbuckets == (1 << log2_nbuckets));
@@ -557,11 +561,7 @@ ExecHashTableCreate(HashState *state, List *hashOperators, List *hashCollations,
 	hashtable->curbatch = 0;
 	hashtable->nbatch_original = nbatch;
 	hashtable->nbatch_outstart = nbatch;
-	/*
-	 * 对称哈希连接不实现 batch 文件的回读状态机。关闭扩展后，即使
-	 * 实际数据量超过估计或 work_mem，也继续把 tuple 保留在当前表中。
-	 */
-	hashtable->growEnabled = (state->parallel_state != NULL);
+	hashtable->growEnabled = true;
 	hashtable->totalTuples = 0;
 	hashtable->partialTuples = 0;
 	hashtable->skewTuples = 0;
@@ -1656,14 +1656,13 @@ ExecParallelHashIncreaseNumBuckets(HashJoinTable hashtable)
  * case by not forcing the slot contents into minimal form; not clear if it's
  * worth the messiness required.
  */
-HashJoinTuple
+void
 ExecHashTableInsert(HashJoinTable hashtable,
 					TupleTableSlot *slot,
 					uint32 hashvalue)
 {
 	bool		shouldFree;
 	MinimalTuple tuple = ExecFetchSlotMinimalTuple(slot, &shouldFree);
-	HashJoinTuple insertedTuple = NULL;
 	int			bucketno;
 	int			batchno;
 
@@ -1700,7 +1699,6 @@ ExecHashTableInsert(HashJoinTable hashtable,
 		/* Push it onto the front of the bucket's list */
 		hashTuple->next.unshared = hashtable->buckets.unshared[bucketno];
 		hashtable->buckets.unshared[bucketno] = hashTuple;
-		insertedTuple = hashTuple;
 
 		/*
 		 * Increase the (optimal) number of buckets if we just exceeded the
@@ -1741,12 +1739,6 @@ ExecHashTableInsert(HashJoinTable hashtable,
 
 	if (shouldFree)
 		heap_free_minimal_tuple(tuple);
-
-	/*
-	 * 流水线 Hash 节点需要知道当前插入的哈希表 tuple，供对称哈希连接
-	 * 设置匹配标记。多 batch 写入临时文件时没有内存 tuple，因此返回 NULL。
-	 */
-	return insertedTuple;
 }
 
 /*
@@ -2002,54 +1994,58 @@ ExecHashGetBucketAndBatch(HashJoinTable hashtable,
  * econtext->ecxt_innertuple, using hjstate->hj_HashTupleSlot as the slot
  * for the latter.
  */
+
 bool
 ExecScanHashBucket(HashJoinState *hjstate,
 				   ExprContext *econtext)
 {
 	ExprState  *hjclauses = hjstate->hashclauses;
-	HashJoinTable hashtable = hjstate->hj_InnerHashTable;
+	HashJoinTable hashtable = hjstate->hj_HashTable;
 	HashJoinTuple hashTuple = hjstate->hj_CurTuple;
 	uint32		hashvalue = hjstate->hj_CurHashValue;
-
 	/*
-	 * hj_CurTuple is the address of the tuple last returned from the current
-	 * bucket, or NULL if it's time to start scanning a new bucket.
-	 *
-	 * If the tuple hashed to a skew bucket then scan the skew bucket
-	 * otherwise scan the standard hashtable bucket.
-	 */
-	if (hashTuple != NULL)
-		hashTuple = hashTuple->next.unshared;
-	else if (hjstate->hj_CurSkewBucketNo != INVALID_SKEW_BUCKET_NO)
-		hashTuple = hashtable->skewBucket[hjstate->hj_CurSkewBucketNo]->tuples;
-	else
-		hashTuple = hashtable->buckets.unshared[hjstate->hj_CurBucketNo];
-
-	while (hashTuple != NULL)
-	{
-		if (hashTuple->hashvalue == hashvalue)
-		{
-			TupleTableSlot *inntuple;
-
-			/* insert hashtable's tuple into exec slot so ExecQual sees it */
-			inntuple = ExecStoreMinimalTuple(HJTUPLE_MINTUPLE(hashTuple),
-											 hjstate->hj_HashTupleSlot,
-											 false);	/* do not pfree */
-			econtext->ecxt_innertuple = inntuple;
-
-			if (ExecQualAndReset(hjclauses, econtext))
-			{
-				hjstate->hj_CurTuple = hashTuple;
-				return true;
-			}
+	* hj_CurTuple is the address of the tuple last returned from the current
+	* bucket, or NULL if it's time to start scanning a new bucket.
+	*
+	* If the tuple hashed to a skew bucket then scan the skew bucket
+	* otherwise scan the standard hashtable bucket.
+	*/
+	if(hjstate->isSymHashJoin){ 
+		//在这里添加你的实现
+		//实现symHashjoin扫描hash桶的算法
+		//可以参照hashjoin扫描hash桶的算法
+		//需要参考hjstate数据结构
+		//要点在于确定正确的hash表、hash元组和hashvalue
 		}
+	}else{ //如果是hashjoin，应该利用原有的扫描hash桶算法
+		if (hashTuple != NULL)
+			hashTuple = hashTuple->next.unshared;
+		else if (hjstate->hj_CurSkewBucketNo != INVALID_SKEW_BUCKET_NO)
+			hashTuple = hashtable->skewBucket[hjstate->hj_CurSkewBucketNo]->tuples;
+		else
+			hashTuple = hashtable->buckets.unshared[hjstate->hj_CurBucketNo];
 
-		hashTuple = hashTuple->next.unshared;
+		while (hashTuple != NULL)
+		{
+			if (hashTuple->hashvalue == hashvalue)
+			{
+				TupleTableSlot *inntuple;
+
+				/* insert hashtable's tuple into exec slot so ExecQual sees it */
+				inntuple = ExecStoreMinimalTuple(HJTUPLE_MINTUPLE(hashTuple),
+												hjstate->hj_HashTupleSlot,
+												false);	/* do not pfree */
+				econtext->ecxt_innertuple = inntuple;
+
+				if (ExecQualAndReset(hjclauses, econtext))
+				{
+					hjstate->hj_CurTuple = hashTuple;
+					return true;
+				}
+			}
+			hashTuple = hashTuple->next.unshared;
+		}
 	}
-
-	/*
-	 * no match
-	 */
 	return false;
 }
 
@@ -2068,7 +2064,7 @@ ExecParallelScanHashBucket(HashJoinState *hjstate,
 						   ExprContext *econtext)
 {
 	ExprState  *hjclauses = hjstate->hashclauses;
-	HashJoinTable hashtable = hjstate->hj_InnerHashTable;
+	HashJoinTable hashtable = hjstate->hj_HashTable;
 	HashJoinTuple hashTuple = hjstate->hj_CurTuple;
 	uint32		hashvalue = hjstate->hj_CurHashValue;
 
@@ -2132,18 +2128,16 @@ ExecPrepHashTableForUnmatched(HashJoinState *hjstate)
 
 /*
  * ExecScanHashTableForUnmatched
- *		scan either hash table for unmatched tuples
+ *		scan the hash table for unmatched inner tuples
  *
- * On success, the tuple is stored into hjstate->hj_CurTuple and the
- * expression-context side selected by scanningInner.
+ * On success, the inner tuple is stored into hjstate->hj_CurTuple and
+ * econtext->ecxt_innertuple, using hjstate->hj_HashTupleSlot as the slot
+ * for the latter.
  */
 bool
-ExecScanHashTableForUnmatched(HashJoinState *hjstate,
-							  HashJoinTable hashtable,
-							  TupleTableSlot *tupleSlot,
-							  ExprContext *econtext,
-							  bool scanningInner)
+ExecScanHashTableForUnmatched(HashJoinState *hjstate, ExprContext *econtext)
 {
+	HashJoinTable hashtable = hjstate->hj_HashTable;
 	HashJoinTuple hashTuple = hjstate->hj_CurTuple;
 
 	for (;;)
@@ -2174,20 +2168,13 @@ ExecScanHashTableForUnmatched(HashJoinState *hjstate,
 		{
 			if (!HeapTupleHeaderHasMatch(HJTUPLE_MINTUPLE(hashTuple)))
 			{
-				TupleTableSlot *unmatchedTuple;
+				TupleTableSlot *inntuple;
 
-				/*
-				 * 对称哈希连接的两张 hash table 都可能需要输出未匹配
-				 * tuple，因此由调用方指定目标 slot 以及 tuple 所属侧。
-				 */
-				unmatchedTuple =
-					ExecStoreMinimalTuple(HJTUPLE_MINTUPLE(hashTuple),
-										 tupleSlot,
-										 false);	/* do not pfree */
-				if (scanningInner)
-					econtext->ecxt_innertuple = unmatchedTuple;
-				else
-					econtext->ecxt_outertuple = unmatchedTuple;
+				/* insert hashtable's tuple into exec slot */
+				inntuple = ExecStoreMinimalTuple(HJTUPLE_MINTUPLE(hashTuple),
+												 hjstate->hj_HashTupleSlot,
+												 false);	/* do not pfree */
+				econtext->ecxt_innertuple = inntuple;
 
 				/*
 				 * Reset temp memory each time; although this function doesn't
@@ -2207,6 +2194,71 @@ ExecScanHashTableForUnmatched(HashJoinState *hjstate,
 		CHECK_FOR_INTERRUPTS();
 	}
 
+	/*
+	 * no more unmatched tuples
+	 */
+	return false;
+}
+
+bool
+ExecScanOutHashTableForUnmatched(HashJoinState *hjstate, ExprContext *econtext){ 
+	HashJoinTable hashtable = hjstate->hj_outerHashTable;
+	HashJoinTuple hashTuple = hjstate->hj_CurOutTuple;
+	
+	for (;;)
+	{
+		/*
+		 * hj_CurTuple is the address of the tuple last returned from the
+		 * current bucket, or NULL if it's time to start scanning a new
+		 * bucket.
+		 */
+		if (hashTuple != NULL)
+			hashTuple = hashTuple->next.unshared;
+		else if (hjstate->hj_CurBucketNo < hashtable->nbuckets)
+		{
+			hashTuple = hashtable->buckets.unshared[hjstate->hj_CurBucketNo];
+			hjstate->hj_CurBucketNo++;
+		}
+		else if (hjstate->hj_CurSkewBucketNo < hashtable->nSkewBuckets)
+		{
+			int			j = hashtable->skewBucketNums[hjstate->hj_CurSkewBucketNo];
+ 
+			hashTuple = hashtable->skewBucket[j]->tuples;
+			hjstate->hj_CurSkewBucketNo++;
+		}
+		else
+			break;				/* finished all buckets */
+ 
+		while (hashTuple != NULL)
+		{
+			if (!HeapTupleHeaderHasMatch(HJTUPLE_MINTUPLE(hashTuple)))
+			{
+				TupleTableSlot *tuple;
+ 
+				/* insert hashtable's tuple into exec slot */
+				tuple = ExecStoreMinimalTuple(HJTUPLE_MINTUPLE(hashTuple),
+												 hjstate->hj_OuterTupleSlot,
+												 false);	/* do not pfree */
+				econtext->ecxt_outertuple = tuple;
+ 
+				/*
+				 * Reset temp memory each time; although this function doesn't
+				 * do any qual eval, the caller will, so let's keep it
+				 * parallel to ExecScanHashBucket.
+				 */
+				ResetExprContext(econtext);
+ 
+				hjstate->hj_CurOutTuple = hashTuple;
+				return true;
+			}
+ 
+			hashTuple = hashTuple->next.unshared;
+		}
+ 
+		/* allow this loop to be cancellable */
+		CHECK_FOR_INTERRUPTS();
+	}
+ 
 	/*
 	 * no more unmatched tuples
 	 */

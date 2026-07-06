@@ -1946,20 +1946,16 @@ typedef struct HashJoinState
 	List	   *hj_OuterHashKeys;	/* list of ExprState nodes */
 	List	   *hj_HashOperators;	/* list of operator OIDs */
 	List	   *hj_Collations;
-	// 对于对称哈希，需要为 inner 和 outer 都维护 Hash Table
-	HashJoinTable hj_InnerHashTable;
-	HashJoinTable hj_OuterHashTable;
-	TupleTableSlot *hj_CurOuterTupleSlot;
-	TupleTableSlot *hj_CurInnerTupleSlot;
-	bool		hj_OuterDone;
-	bool		hj_InnerDone;
+	bool       isSymHashJoin; /*用于判断是否为SymHashJoin，以便在explain.c中输出正确的的类型，请勿删除*/
+	bool       scanBucket; //true代表接下来探测innerHashTable槽，false代表探测outerHashTable槽 
+	HashJoinTable hj_HashTable;
+	HashJoinTable hj_outerHashTable;
 	uint32		hj_CurHashValue;
+	uint32		hj_CurOutHashValue;
 	int			hj_CurBucketNo;
 	int			hj_CurSkewBucketNo;
 	HashJoinTuple hj_CurTuple;
-	uint32		hj_CurOuterHashValue;
-	int			hj_CurOuterBucketNo;
-	HashJoinTuple hj_CurOuterTuple;
+	HashJoinTuple hj_CurOutTuple;
 	TupleTableSlot *hj_OuterTupleSlot;
 	TupleTableSlot *hj_HashTupleSlot;
 	TupleTableSlot *hj_NullOuterTupleSlot;
@@ -1968,6 +1964,11 @@ typedef struct HashJoinState
 	int			hj_JoinState;
 	bool		hj_MatchedOuter;
 	bool		hj_OuterNotEmpty;
+	bool        innerTupleNull;
+	bool        outerTupleNull;
+	bool		fillInnerTableFinished;
+	bool		fillOuterTableFinished;
+	bool		firstFill;
 } HashJoinState;
 
 
@@ -2286,20 +2287,18 @@ typedef struct SharedHashInfo
  *	 HashState information
  * ----------------
  */
-typedef struct HashState
+typedef struct HashState //添加新的属性以满足对称hash算法的需求
 {
 	PlanState	ps;				/* its first field is NodeTag */
 	HashJoinTable hashtable;	/* hash table for the hashjoin */
 	List	   *hashkeys;		/* list of ExprState nodes */
-	uint32		hashvalue;		/* 由 ExecHash 返回的哈希值，以便复用*/
-	HashJoinTuple hashTuple;	/* ExecHash 本次插入的哈希表元组 */
-	bool		hashOuter;		/* 是否使用连接操作符左侧的哈希函数 */
-
 	SharedHashInfo *shared_info;	/* one entry per worker */
 	HashInstrumentation *hinstrument;	/* this worker's entry */
-
+ 
 	/* Parallel hash state. */
 	struct ParallelHashJoinState *parallel_state;
+	uint32 		curInsertHashValue; //存放当前被压入hash表中的hash值
+	bool 		insertTupleValueEqulNull;
 } HashState;
 
 /* ----------------
