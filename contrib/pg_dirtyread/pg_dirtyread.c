@@ -35,6 +35,8 @@ void _PG_init(void)
 
 Datum dirtyread(PG_FUNCTION_ARGS);
 
+static bool dirtyread_tuple_visible(HeapTuple tuple);
+
 typedef struct dirtyread_ctx_state
 {
 	Relation		rel;
@@ -43,6 +45,30 @@ typedef struct dirtyread_ctx_state
 } dirtyread_ctx_state;
 
 PG_MODULE_MAGIC;
+
+static bool
+dirtyread_tuple_visible(HeapTuple tuple)
+{
+	TransactionId xmin;
+	TransactionId xmax;
+
+	if (txn_id <= 0)
+		return true;
+
+	xmin = HeapTupleHeaderGetRawXmin(tuple->t_data);
+	if (TransactionIdIsNormal(xmin) && xmin > (TransactionId) txn_id)
+		return false;
+
+	if ((tuple->t_data->t_infomask & HEAP_XMAX_INVALID) ||
+		HEAP_XMAX_IS_LOCKED_ONLY(tuple->t_data->t_infomask))
+		return true;
+
+	xmax = HeapTupleHeaderGetUpdateXid(tuple->t_data);
+	if (!TransactionIdIsNormal(xmax))
+		return true;
+
+	return xmax > (TransactionId) txn_id;
+}
 
 PG_FUNCTION_INFO_V1(dirtyread);
 Datum dirtyread(PG_FUNCTION_ARGS)
@@ -79,14 +105,13 @@ Datum dirtyread(PG_FUNCTION_ARGS)
 	funcctx = SRF_PERCALL_SETUP();
 	inter_call_data = (dirtyread_ctx_state *)funcctx->user_fctx;
 
-	if ((tuple = heap_getnext(inter_call_data->scan, ForwardScanDirection)) != NULL)
+	while ((tuple = heap_getnext(inter_call_data->scan, ForwardScanDirection)) != NULL)
 	{
-		SRF_RETURN_NEXT(funcctx, heap_copy_tuple_as_datum(tuple, inter_call_data->desc));
+		if (dirtyread_tuple_visible(tuple))
+			SRF_RETURN_NEXT(funcctx, heap_copy_tuple_as_datum(tuple, inter_call_data->desc));
 	}
-	else
-	{
-		heap_endscan(inter_call_data->scan);
-		table_close(inter_call_data->rel, AccessShareLock);
-		SRF_RETURN_DONE(funcctx);
-	}
+
+	heap_endscan(inter_call_data->scan);
+	table_close(inter_call_data->rel, AccessShareLock);
+	SRF_RETURN_DONE(funcctx);
 }
